@@ -616,6 +616,214 @@ public class ConnectionPoolTest
     }
 
     @Test
+    public void testStatisticsTrackBasicUsage() throws SQLException
+    {
+        ConnectionPool.Stats stats;
+        Connection first;
+        Connection second;
+
+        pool = ConnectionPool.builder(database).maximum(1).build();
+
+        stats = pool.getStats();
+
+        assertEquals(0, stats.getRequestedCount());
+        assertEquals(0, stats.getFailedRequestCount());
+        assertEquals(0, stats.getCreatedCount());
+        assertEquals(0, stats.getIdleCount());
+        assertEquals(0, stats.getActiveCount());
+        assertEquals(0, stats.getTotalCount());
+
+        first = pool.getConnection();
+
+        stats = pool.getStats();
+
+        assertEquals(1, stats.getRequestedCount());
+        assertEquals(1, stats.getCreatedCount());
+        assertEquals(1, stats.getActiveCount());
+        assertEquals(0, stats.getIdleCount());
+
+        assertThrows(SQLException.class, () -> pool.getConnection());
+
+        stats = pool.getStats();
+
+        assertEquals(1, stats.getRequestedCount());
+        assertEquals(1, stats.getFailedRequestCount());
+
+        first.close();
+
+        stats = pool.getStats();
+
+        assertEquals(1, stats.getReturnedCount());
+        assertEquals(1, stats.getIdleCount());
+
+        second = pool.getConnection();
+
+        stats = pool.getStats();
+
+        assertEquals(2, stats.getRequestedCount());
+        assertEquals(1, stats.getCreatedCount());
+        assertEquals(stats.getIdleCount() + stats.getActiveCount(), stats.getTotalCount());
+    }
+
+    @Test
+    public void testStatisticsTrackDroppedConnections() throws SQLException
+    {
+        ConnectionPool.Stats stats;
+        Connection borrowed;
+        Connection next;
+        TestConnection raw;
+
+        pool = ConnectionPool.builder(database).build();
+
+        borrowed = pool.getConnection();
+
+        raw = borrowed.unwrap(TestConnection.class);
+
+        borrowed.close();
+
+        // simulate the connection being killed while it sits idle in the pool
+        raw.close();
+
+        next = pool.getConnection();
+
+        stats = pool.getStats();
+
+        assertEquals(1, stats.getDroppedCount());
+        assertEquals(2, stats.getRequestedCount());
+        assertEquals(2, stats.getCreatedCount());
+        assertEquals(0, stats.getDiscardedCount());
+        assertEquals(1, stats.getTotalCount());
+        assertNotSame(raw, next.unwrap(TestConnection.class));
+    }
+
+    @Test
+    public void testStatisticsTrackExpiration() throws Exception
+    {
+        ConnectionPool.Stats stats;
+        Connection borrowed;
+
+        pool = ConnectionPool.builder(database)
+                .connectionTimeout(Duration.ofMillis(100))
+                .build();
+
+        borrowed = pool.getConnection();
+
+        borrowed.close();
+
+        Thread.sleep(400);
+
+        stats = pool.getStats();
+
+        assertEquals(1, stats.getExpiredCount());
+        assertEquals(0, stats.getIdleCount());
+    }
+
+    @Test
+    public void testStatisticsTrackLeaksAndReclaim() throws Exception
+    {
+        ConnectionPool.Stats stats;
+        Connection leaked;
+        Connection replacement;
+
+        pool = ConnectionPool.builder(database)
+                .maximum(1)
+                .connectionTimeout(Duration.ofMillis(100))
+                .leakDetection(true)
+                .leakDetectionTimeout(Duration.ofMillis(100))
+                .reclaimOnLeak(true)
+                .build();
+
+        leaked = pool.getConnection();
+
+        long deadline = System.currentTimeMillis() + 2000;
+
+        while(pool.getStats().getLeaksReclaimedCount() < 1 && System.currentTimeMillis() < deadline) Thread.sleep(25);
+
+        stats = pool.getStats();
+
+        assertEquals(1, stats.getLeaksDetectedCount());
+        assertEquals(1, stats.getLeaksReclaimedCount());
+        assertEquals(0, stats.getTotalCount());
+
+        replacement = pool.getConnection();
+
+        stats = pool.getStats();
+
+        assertEquals(2, stats.getRequestedCount());
+        assertEquals(2, stats.getCreatedCount());
+        assertEquals(1, stats.getTotalCount());
+    }
+
+    @Test
+    public void testStatisticsTrackReplenishment() throws Exception
+    {
+        ConnectionPool.Stats stats;
+        Connection first;
+        Connection second;
+
+        pool = ConnectionPool.builder(database)
+                .minimum(2)
+                .maximum(5)
+                .build();
+
+        stats = pool.getStats();
+
+        assertEquals(2, stats.getCreatedCount());
+        assertEquals(0, stats.getReplenishedCount());
+        assertEquals(2, stats.getTotalCount());
+
+        first = pool.getConnection();
+        second = pool.getConnection();
+
+        first.unwrap(TestConnection.class).close();
+        second.unwrap(TestConnection.class).close();
+
+        first.close();
+        second.close();
+
+        stats = pool.getStats();
+
+        assertEquals(2, stats.getDiscardedCount());
+        assertEquals(0, stats.getTotalCount());
+
+        Thread.sleep(1300);
+
+        stats = pool.getStats();
+
+        assertEquals(2, stats.getReplenishedCount());
+        assertEquals(4, stats.getCreatedCount());
+        assertEquals(2, stats.getTotalCount());
+        assertEquals(2, stats.getIdleCount());
+    }
+
+    @Test
+    public void testStatisticsTrackShutdown() throws SQLException
+    {
+        ConnectionPool.Stats stats;
+        Connection borrowed;
+
+        pool = ConnectionPool.builder(database).build();
+
+        borrowed = pool.getConnection();
+
+        borrowed.close();
+
+        pool.close();
+
+        stats = pool.getStats();
+
+        assertEquals(1, stats.getClosedOnShutdownCount());
+        assertEquals(0, stats.getIdleCount());
+        assertEquals(0, stats.getTotalCount());
+
+        assertThrows(SQLException.class, () -> pool.getConnection());
+
+        stats = pool.getStats();
+
+        assertEquals(1, stats.getFailedRequestCount());
+    }
+
+    @Test
     public void testLeakIsNotReportedWhileInUse() throws Exception
     {
         AtomicInteger reports = new AtomicInteger();

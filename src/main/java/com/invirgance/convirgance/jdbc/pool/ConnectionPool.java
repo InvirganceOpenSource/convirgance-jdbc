@@ -65,6 +65,11 @@ import javax.sql.DataSource;
  * new limits on its next cycle, and connections are never closed abruptly just
  * because the configuration changed.</p>
  *
+ * <p>The pool also keeps statistics on its own usage — how many connections were
+ * requested, returned, discarded, dropped, expired, created, and leaked — alongside the
+ * current state of the pool, available as a consistent snapshot via
+ * {@link #getStats()}.</p>
+ *
  * <p>The pool can also watch for connection leaks. When leak detection is enabled,
  * every connection handed out is wrapped with {@link TrackedConnection} from the
  * tracking package, so the pool can tell a connection that is legitimately in use
@@ -150,6 +155,18 @@ public class ConnectionPool implements DataSource, AutoCloseable
     private final ScheduledExecutorService sweeper;
     private int total;
     private boolean shutdown;
+    private long requested;
+    private long failedRequests;
+    private long returned;
+    private long discarded;
+    private long dropped;
+    private long created;
+    private long replenished;
+    private long expired;
+    private long leaksDetected;
+    private long leaksReclaimed;
+    private long replenishFailures;
+    private long closedOnShutdown;
 
     /**
      * Create a new ConnectionPool with default settings. Alternative to using
@@ -185,6 +202,8 @@ public class ConnectionPool implements DataSource, AutoCloseable
                 entry = new Entry(connection);
 
                 entry.lastUsed = System.currentTimeMillis();
+
+                created++;
 
                 idle.addLast(entry);
                 total++;
@@ -235,7 +254,11 @@ public class ConnectionPool implements DataSource, AutoCloseable
 
         synchronized(lock)
         {
-            if(shutdown) throw new SQLException("The connection pool is closed");
+            if(shutdown)
+            {
+                failedRequests++;
+                throw new SQLException("The connection pool is closed");
+            }
 
             entry = borrow();
         }
@@ -537,6 +560,22 @@ public class ConnectionPool implements DataSource, AutoCloseable
         }
     }
 
+    /**
+     * Returns a snapshot of the pool's usage statistics.
+     *
+     * <p>The snapshot combines cumulative counters — how many connections were
+     * requested, returned, discarded, dropped, expired, created, and leaked — with the
+     * current gauges of the pool's state. All values are captured together at a
+     * single point in time, so the gauges are internally consistent and line up
+     * with the counters.</p>
+     *
+     * @return The statistics snapshot.
+     */
+    public Stats getStats()
+    {
+        return new Stats(this);
+    }
+
     @Override
     public PrintWriter getLogWriter() throws SQLException
     {
@@ -602,6 +641,8 @@ public class ConnectionPool implements DataSource, AutoCloseable
 
             entries = new ArrayList<>(idle);
 
+            closedOnShutdown += entries.size();
+
             idle.clear();
             total -= entries.size();
         }
@@ -621,15 +662,34 @@ public class ConnectionPool implements DataSource, AutoCloseable
 
             if(entry != null)
             {
-                if(isUsable(entry)) return checkout(entry);
+                if(isUsable(entry))
+                {
+                    requested++;
+                    return checkout(entry);
+                }
 
                 total--;
+                dropped++;
             }
 
-            if(total >= maximum) throw new SQLException("Connection pool is exhausted: " + maximum + " connections in use");
+            if(total >= maximum)
+            {
+                failedRequests++;
+                throw new SQLException("Connection pool is exhausted: " + maximum + " connections in use");
+            }
 
-            entry = new Entry(source.getConnection());
+            try
+            {
+                entry = new Entry(source.getConnection());
+            }
+            catch(SQLException e)
+            {
+                failedRequests++;
+                throw e;
+            }
 
+            created++;
+            requested++;
             total++;
 
             return checkout(entry);
@@ -703,9 +763,14 @@ public class ConnectionPool implements DataSource, AutoCloseable
         {
             if(shutdown) discard = true;
 
-            if(discard) total--;
+            if(discard)
+            {
+                total--;
+                discarded++;
+            }
             else
             {
+                returned++;
                 entry.lastUsed = System.currentTimeMillis();
                 idle.addLast(entry);
             }
@@ -801,7 +866,7 @@ public class ConnectionPool implements DataSource, AutoCloseable
 
     private void sweep()
     {
-        List<Entry> expired = new ArrayList<>();
+        List<Entry> expiredEntries = new ArrayList<>();
         List<DetectedLeak> leaked = new ArrayList<>();
         List<Entry> reclaiming = new ArrayList<>();
         long now;
@@ -823,11 +888,13 @@ public class ConnectionPool implements DataSource, AutoCloseable
                     if(entry.tracked.isLeaked(leakDetectionTimeout))
                     {
                         entry.leakReported = true;
+                        leaksDetected++;
                         leaked.add(new DetectedLeak(entry, reclaimOnLeak));
 
                         if(reclaimOnLeak)
                         {
                             entry.reclaimed = true;
+                            leaksReclaimed++;
                             reclaiming.add(entry);
                         }
                     }
@@ -855,7 +922,8 @@ public class ConnectionPool implements DataSource, AutoCloseable
                 if(now - expiring.lastUsed < timeout) break;
 
                 iterator.remove();
-                expired.add(expiring);
+                expiredEntries.add(expiring);
+                expired++;
                 total--;
             }
 
@@ -869,7 +937,7 @@ public class ConnectionPool implements DataSource, AutoCloseable
             if(leak.reclaim) closeQuietly(leak.connection);
         }
 
-        for(Entry entry : expired) closeQuietly(entry.connection);
+        for(Entry entry : expiredEntries) closeQuietly(entry.connection);
 
         for(int i = 0; i < deficit; i++) replenish();
     }
@@ -885,6 +953,11 @@ public class ConnectionPool implements DataSource, AutoCloseable
         }
         catch(SQLException e)
         {
+            synchronized(lock)
+            {
+                replenishFailures++;
+            }
+
             logger.log(Level.WARNING, "Unable to replenish the connection pool", e);
 
             return;
@@ -894,6 +967,9 @@ public class ConnectionPool implements DataSource, AutoCloseable
 
         synchronized(lock)
         {
+            created++;
+            replenished++;
+
             accepted = !shutdown && total < maximum;
 
             if(accepted)
@@ -978,6 +1054,219 @@ public class ConnectionPool implements DataSource, AutoCloseable
             this.tracked = entry.tracked;
             this.checkout = entry.checkout;
             this.reclaim = reclaim;
+        }
+    }
+
+    /**
+     * A point-in-time snapshot of a connection pool's usage statistics.
+     *
+     * <p>Counters are cumulative totals since the pool was created; they never
+     * decrease and are not reset. Gauges are the pool's current state at the moment
+     * the snapshot was taken. All values are captured together under the pool's
+     * lock, so the gauges are internally consistent (idle plus active always equals
+     * total) and line up with the counters.</p>
+     *
+     * @author jbanes
+     */
+    public static final class Stats
+    {
+        private final long requested;
+        private final long failedRequests;
+        private final long returned;
+        private final long discarded;
+        private final long dropped;
+        private final long created;
+        private final long replenished;
+        private final long expired;
+        private final long leaksDetected;
+        private final long leaksReclaimed;
+        private final long replenishFailures;
+        private final long closedOnShutdown;
+        private final int idleCount;
+        private final int activeCount;
+        private final int totalCount;
+
+        Stats(ConnectionPool pool)
+        {
+            synchronized(pool.lock)
+            {
+                this.requested = pool.requested;
+                this.failedRequests = pool.failedRequests;
+                this.returned = pool.returned;
+                this.discarded = pool.discarded;
+                this.dropped = pool.dropped;
+                this.created = pool.created;
+                this.replenished = pool.replenished;
+                this.expired = pool.expired;
+                this.leaksDetected = pool.leaksDetected;
+                this.leaksReclaimed = pool.leaksReclaimed;
+                this.replenishFailures = pool.replenishFailures;
+                this.closedOnShutdown = pool.closedOnShutdown;
+                this.idleCount = pool.idle.size();
+                this.activeCount = pool.active.size();
+                this.totalCount = pool.total;
+            }
+        }
+
+        /**
+         * Returns the number of connections the pool has successfully handed out.
+         *
+         * @return The requested count.
+         */
+        public long getRequestedCount()
+        {
+            return requested;
+        }
+
+        /**
+         * Returns the number of connection requests that failed, because the pool
+         * was exhausted or closed, or a connection could not be opened.
+         *
+         * @return The failed request count.
+         */
+        public long getFailedRequestCount()
+        {
+            return failedRequests;
+        }
+
+        /**
+         * Returns the number of connections returned to the pool after being
+         * closed.
+         *
+         * @return The returned count.
+         */
+        public long getReturnedCount()
+        {
+            return returned;
+        }
+
+        /**
+         * Returns the number of connections closed on return instead of being
+         * re-pooled, because they were broken, could not be cleaned, or the pool
+         * was shutting down.
+         *
+         * @return The discarded count.
+         */
+        public long getDiscardedCount()
+        {
+            return discarded;
+        }
+
+        /**
+         * Returns the number of connections found closed or broken while idle in
+         * the pool, discarded when a connection was requested.
+         *
+         * @return The dropped count.
+         */
+        public long getDroppedCount()
+        {
+            return dropped;
+        }
+
+        /**
+         * Returns the number of physical connections opened from the underlying
+         * data source.
+         *
+         * @return The created count.
+         */
+        public long getCreatedCount()
+        {
+            return created;
+        }
+
+        /**
+         * Returns the number of connections opened by the maintenance task to
+         * restore the minimum.
+         *
+         * @return The replenished count.
+         */
+        public long getReplenishedCount()
+        {
+            return replenished;
+        }
+
+        /**
+         * Returns the number of idle connections closed for being unused longer
+         * than the connection timeout.
+         *
+         * @return The expired count.
+         */
+        public long getExpiredCount()
+        {
+            return expired;
+        }
+
+        /**
+         * Returns the number of leaks detected, counted once per checkout.
+         *
+         * @return The leaks detected count.
+         */
+        public long getLeaksDetectedCount()
+        {
+            return leaksDetected;
+        }
+
+        /**
+         * Returns the number of leaked connections closed and reclaimed.
+         *
+         * @return The leaks reclaimed count.
+         */
+        public long getLeaksReclaimedCount()
+        {
+            return leaksReclaimed;
+        }
+
+        /**
+         * Returns the number of failures to open a connection while replenishing
+         * the minimum.
+         *
+         * @return The replenish failure count.
+         */
+        public long getReplenishFailureCount()
+        {
+            return replenishFailures;
+        }
+
+        /**
+         * Returns the number of idle connections closed when the pool was shut
+         * down.
+         *
+         * @return The closed on shutdown count.
+         */
+        public long getClosedOnShutdownCount()
+        {
+            return closedOnShutdown;
+        }
+
+        /**
+         * Returns the number of connections currently sitting idle in the pool.
+         *
+         * @return The idle count.
+         */
+        public int getIdleCount()
+        {
+            return idleCount;
+        }
+
+        /**
+         * Returns the number of connections currently checked out of the pool.
+         *
+         * @return The active count.
+         */
+        public int getActiveCount()
+        {
+            return activeCount;
+        }
+
+        /**
+         * Returns the number of connections the pool currently holds, idle and
+         * checked out together.
+         *
+         * @return The total count.
+         */
+        public int getTotalCount()
+        {
+            return totalCount;
         }
     }
 
