@@ -35,11 +35,16 @@ import com.invirgance.convirgance.jdbc.tracking.TrackedConnection;
  * reported once per checkout; reporting again requires the connection to be checked
  * out again.</p>
  *
- * <p>The pool reports leaks rather than closing them, since a connection that has
- * been idle for a while may still be in legitimate use. It is up to the listener to
- * decide what to do, if anything. When no listener is configured the pool logs a
- * warning instead. Reports include the stack trace of the code that checked the
+ * <p>By default the pool reports leaks rather than closing them, since a connection
+ * that has been idle for a while may still be in legitimate use. It is up to the
+ * listener to decide what to do, if anything. When no listener is configured the pool
+ * logs a warning instead. Reports include the stack trace of the code that checked the
  * connection out, so a leak can be traced back to where it happened.</p>
+ *
+ * <p>For systems where correction is preferred over reporting, the pool can be
+ * configured to reclaim leaked connections automatically (see
+ * {@link ConnectionPool#setReclaimOnLeak(boolean)}). Leaks are still reported to the
+ * listener before the connection is closed.</p>
  *
  * <p>Listeners are invoked on the pool's maintenance thread, so they should not
  * block for long.</p>

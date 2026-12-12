@@ -76,8 +76,11 @@ import javax.sql.DataSource;
  * application that borrowed it. Capturing a stack trace on every checkout is not
  * free, which is one more reason leak detection is off by default. Leak detection
  * is off by default, and its timeout defaults to 5000 milliseconds. Leaked
- * connections are reported, never closed, since idleness alone does not prove a
- * leak.</p>
+ * connections are reported by default, since idleness alone does not prove a
+ * leak; for systems where a long-idle checked-out connection is certain to be a
+ * bug, the pool can optionally reclaim them automatically: the connection is
+ * closed and its slot freed, even while the code holding it still has a
+ * reference.</p>
  *
  * <p>The pool is a {@link DataSource} itself, so it can be used anywhere a data
  * source is expected:</p>
@@ -126,6 +129,11 @@ public class ConnectionPool implements DataSource, AutoCloseable
      */
     public static final Duration DEFAULT_LEAK_DETECTION_TIMEOUT = Duration.ofMillis(5000);
 
+    /**
+     * The default for automatically reclaiming leaked connections: off.
+     */
+    public static final boolean DEFAULT_RECLAIM_ON_LEAK = false;
+
     private static final Logger logger = Logger.getLogger(ConnectionPool.class.getName());
 
     private final DataSource source;
@@ -135,6 +143,7 @@ public class ConnectionPool implements DataSource, AutoCloseable
     private boolean leakDetection;
     private Duration leakDetectionTimeout;
     private LeakListener leakListener;
+    private boolean reclaimOnLeak;
     private final Object lock = new Object();
     private final Deque<Entry> idle = new ArrayDeque<>();
     private final List<Entry> active = new ArrayList<>();
@@ -166,6 +175,7 @@ public class ConnectionPool implements DataSource, AutoCloseable
         this.leakDetection = builder.leakDetection;
         this.leakDetectionTimeout = builder.leakDetectionTimeout;
         this.leakListener = builder.leakListener;
+        this.reclaimOnLeak = builder.reclaimOnLeak;
 
         try
         {
@@ -452,6 +462,42 @@ public class ConnectionPool implements DataSource, AutoCloseable
     }
 
     /**
+     * Returns whether connections detected as leaked are reclaimed automatically.
+     *
+     * @return true if leaked connections are closed and their slots freed, false if
+     *         they are only reported.
+     */
+    public boolean isReclaimOnLeak()
+    {
+        synchronized(lock)
+        {
+            return reclaimOnLeak;
+        }
+    }
+
+    /**
+     * Sets whether connections detected as leaked are reclaimed automatically.
+     *
+     * <p>When enabled, a connection detected as leaked is closed and its slot
+     * freed, even though the code holding it still has a reference: further use of
+     * that connection will fail, and closing it later has no effect. If a minimum
+     * number of connections is configured, the pool replenishes itself on the next
+     * maintenance cycle.</p>
+     *
+     * <p>Reclamation only has an effect while leak detection is enabled, since
+     * leaks are only identified by detection.</p>
+     *
+     * @param reclaimOnLeak true to reclaim leaked connections, false to only report them.
+     */
+    public void setReclaimOnLeak(boolean reclaimOnLeak)
+    {
+        synchronized(lock)
+        {
+            this.reclaimOnLeak = reclaimOnLeak;
+        }
+    }
+
+    /**
      * Returns the number of connections currently sitting idle in the pool.
      *
      * @return The idle count.
@@ -643,6 +689,8 @@ public class ConnectionPool implements DataSource, AutoCloseable
 
             handler.returned = true;
 
+            if(entry.reclaimed) return;
+
             active.remove(entry);
             entry.tracked = null;
             entry.checkout = null;
@@ -755,6 +803,7 @@ public class ConnectionPool implements DataSource, AutoCloseable
     {
         List<Entry> expired = new ArrayList<>();
         List<DetectedLeak> leaked = new ArrayList<>();
+        List<Entry> reclaiming = new ArrayList<>();
         long now;
         long timeout;
         Iterator<Entry> iterator;
@@ -774,8 +823,22 @@ public class ConnectionPool implements DataSource, AutoCloseable
                     if(entry.tracked.isLeaked(leakDetectionTimeout))
                     {
                         entry.leakReported = true;
-                        leaked.add(new DetectedLeak(entry.tracked, entry.checkout));
+                        leaked.add(new DetectedLeak(entry, reclaimOnLeak));
+
+                        if(reclaimOnLeak)
+                        {
+                            entry.reclaimed = true;
+                            reclaiming.add(entry);
+                        }
                     }
+                }
+
+                for(Entry entry : reclaiming)
+                {
+                    active.remove(entry);
+                    entry.tracked = null;
+                    entry.checkout = null;
+                    total--;
                 }
             }
 
@@ -799,7 +862,12 @@ public class ConnectionPool implements DataSource, AutoCloseable
             deficit = minimum - total;
         }
 
-        for(DetectedLeak leak : leaked) reportLeak(leak);
+        for(DetectedLeak leak : leaked)
+        {
+            reportLeak(leak);
+
+            if(leak.reclaim) closeQuietly(leak.connection);
+        }
 
         for(Entry entry : expired) closeQuietly(entry.connection);
 
@@ -884,6 +952,7 @@ public class ConnectionPool implements DataSource, AutoCloseable
         StackTraceElement[] checkout;
         long lastUsed;
         boolean leakReported;
+        boolean reclaimed;
 
         Entry(Connection connection)
         {
@@ -898,13 +967,17 @@ public class ConnectionPool implements DataSource, AutoCloseable
      */
     private static final class DetectedLeak
     {
+        final Connection connection;
         final TrackedConnection tracked;
         final StackTraceElement[] checkout;
+        final boolean reclaim;
 
-        DetectedLeak(TrackedConnection tracked, StackTraceElement[] checkout)
+        DetectedLeak(Entry entry, boolean reclaim)
         {
-            this.tracked = tracked;
-            this.checkout = checkout;
+            this.connection = entry.connection;
+            this.tracked = entry.tracked;
+            this.checkout = entry.checkout;
+            this.reclaim = reclaim;
         }
     }
 
@@ -920,6 +993,7 @@ public class ConnectionPool implements DataSource, AutoCloseable
         private boolean leakDetection = DEFAULT_LEAK_DETECTION;
         private Duration leakDetectionTimeout = DEFAULT_LEAK_DETECTION_TIMEOUT;
         private LeakListener leakListener;
+        private boolean reclaimOnLeak = DEFAULT_RECLAIM_ON_LEAK;
 
         Builder(DataSource source)
         {
@@ -1037,6 +1111,22 @@ public class ConnectionPool implements DataSource, AutoCloseable
         public Builder leakListener(LeakListener leakListener)
         {
             this.leakListener = leakListener;
+
+            return this;
+        }
+
+        /**
+         * Enables or disables automatic reclamation of connections detected as
+         * leaked. Reclaimed connections are closed and their slots freed, even
+         * though the code holding them still has a reference. Defaults to
+         * {@link ConnectionPool#DEFAULT_RECLAIM_ON_LEAK} (off).
+         *
+         * @param reclaimOnLeak true to reclaim leaked connections, false to only report them.
+         * @return This builder.
+         */
+        public Builder reclaimOnLeak(boolean reclaimOnLeak)
+        {
+            this.reclaimOnLeak = reclaimOnLeak;
 
             return this;
         }

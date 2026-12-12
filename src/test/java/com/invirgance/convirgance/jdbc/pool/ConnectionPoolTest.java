@@ -79,6 +79,7 @@ public class ConnectionPoolTest
         assertEquals(Duration.ofSeconds(30), pool.getConnectionTimeout());
         assertFalse(pool.isLeakDetection());
         assertEquals(5000, pool.getLeakDetectionTimeout().toMillis());
+        assertFalse(pool.isReclaimOnLeak());
         assertNull(pool.getLeakListener());
     }
 
@@ -98,6 +99,7 @@ public class ConnectionPoolTest
         pool.setLeakDetection(true);
         pool.setLeakDetectionTimeout(Duration.ofMillis(2500));
         pool.setLeakListener(listener);
+        pool.setReclaimOnLeak(true);
 
         assertEquals(10, pool.getMaximum());
         assertEquals(2, pool.getMinimum());
@@ -105,6 +107,7 @@ public class ConnectionPoolTest
         assertTrue(pool.isLeakDetection());
         assertEquals(Duration.ofMillis(2500), pool.getLeakDetectionTimeout());
         assertSame(listener, pool.getLeakListener());
+        assertTrue(pool.isReclaimOnLeak());
 
         pool.setLeakListener(null);
 
@@ -517,6 +520,99 @@ public class ConnectionPoolTest
         assertEquals(1, reports.get());
         assertFalse(early.isClosed());
         assertFalse(late.isClosed());
+    }
+
+    @Test
+    public void testLeakedConnectionIsReclaimed() throws Exception
+    {
+        CountDownLatch latch = new CountDownLatch(1);
+        Connection leaked;
+        Connection replacement;
+        TestConnection raw;
+
+        pool = ConnectionPool.builder(database)
+                .maximum(1)
+                .connectionTimeout(Duration.ofMillis(100))
+                .leakDetection(true)
+                .leakDetectionTimeout(Duration.ofMillis(100))
+                .reclaimOnLeak(true)
+                .leakListener((tracked, trace) -> latch.countDown())
+                .build();
+
+        leaked = pool.getConnection();
+
+        raw = leaked.unwrap(TestConnection.class);
+
+        assertThrows(SQLException.class, () -> pool.getConnection());
+
+        assertTrue(latch.await(2, TimeUnit.SECONDS));
+
+        Thread.sleep(300);
+
+        assertTrue(raw.isClosed());
+        assertEquals(0, pool.getTotalCount());
+
+        replacement = pool.getConnection();
+
+        assertNotNull(replacement);
+        assertEquals(1, pool.getTotalCount());
+    }
+
+    @Test
+    public void testReclaimedConnectionCloseIsIgnored() throws Exception
+    {
+        CountDownLatch latch = new CountDownLatch(1);
+        Connection leaked;
+        Connection replacement;
+
+        pool = ConnectionPool.builder(database)
+                .maximum(1)
+                .connectionTimeout(Duration.ofMillis(100))
+                .leakDetection(true)
+                .leakDetectionTimeout(Duration.ofMillis(100))
+                .reclaimOnLeak(true)
+                .leakListener((tracked, trace) -> latch.countDown())
+                .build();
+
+        leaked = pool.getConnection();
+
+        assertTrue(latch.await(2, TimeUnit.SECONDS));
+
+        replacement = pool.getConnection();
+
+        assertEquals(1, pool.getTotalCount());
+
+        leaked.close();
+
+        assertEquals(1, pool.getTotalCount());
+        assertEquals(1, pool.getActiveCount());
+        assertEquals(0, pool.getIdleCount());
+    }
+
+    @Test
+    public void testReclaimedSlotIsReplenished() throws Exception
+    {
+        pool = ConnectionPool.builder(database)
+                .minimum(2)
+                .maximum(5)
+                .connectionTimeout(Duration.ofMillis(100))
+                .leakDetection(true)
+                .leakDetectionTimeout(Duration.ofMillis(100))
+                .reclaimOnLeak(true)
+                .build();
+
+        assertEquals(2, pool.getIdleCount());
+
+        pool.getConnection();
+        pool.getConnection();
+
+        assertEquals(2, pool.getActiveCount());
+
+        Thread.sleep(600);
+
+        assertEquals(0, pool.getActiveCount());
+        assertEquals(2, pool.getTotalCount());
+        assertEquals(2, pool.getIdleCount());
     }
 
     @Test
